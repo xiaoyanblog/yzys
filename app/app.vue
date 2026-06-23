@@ -1,17 +1,27 @@
+<script setup lang="ts">
+const route = useRoute()
+const isManager = computed(() => route.path === '/manage')
+</script>
+
 <template>
 <NuxtLoadingIndicator />
 <NuxtRouteAnnouncer :style="{ position: 'absolute' }" />
-<BlogSkipToContent />
-<BlogSidebar />
-<div id="content">
-	<main id="main-content">
-		<NuxtPage />
-		<BlogFooter />
-	</main>
-	<BlogAside />
-</div>
-<BlogPanel />
-<BikariyaModals />
+
+<NuxtPage v-if="isManager" />
+
+<template v-else>
+	<BlogSkipToContent />
+	<BlogSidebar />
+	<div id="content">
+		<main id="main-content">
+			<NuxtPage />
+			<BlogFooter />
+		</main>
+		<BlogAside />
+	</div>
+	<BlogPanel />
+	<BikariyaModals />
+</template>
 </template>
 
 <!-- eslint-disable-next-line vue/enforce-style-attribute -->
