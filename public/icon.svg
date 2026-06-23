@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Blog icon">
+	<rect width="128" height="128" rx="28" fill="#f7f3ea"/>
+	<path d="M34 38h60a10 10 0 0 1 10 10v42a10 10 0 0 1-10 10H34a10 10 0 0 1-10-10V48a10 10 0 0 1 10-10Z" fill="#2f6f73"/>
+	<path d="M42 53h44M42 67h34M42 81h26" stroke="#f7f3ea" stroke-width="7" stroke-linecap="round"/>
+	<circle cx="92" cy="82" r="14" fill="#e7a84b"/>
+</svg>
