@@ -11,20 +11,46 @@ interface LocalPost {
 	body: string
 }
 
-type SectionKey = 'posts' | 'categories' | 'tags'
-type EditorMode = 'write' | 'preview' | 'split'
+type SectionKey = 'posts' | 'drafts' | 'categories' | 'tags' | 'deploy'
+type ToastType = 'success' | 'error'
 
-function formatInputDate(date = new Date()) {
-	const pad = (value: number) => value.toString().padStart(2, '0')
-	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+interface EditorState {
+	file: string
+	title: string
+	description: string
+	date: string
+	categoryText: string
+	tagText: string
+	slug: string
+	content: string
+	draft: boolean
 }
 
-function emptyPost() {
+interface LocalActionTask {
+	id: string
+	action: 'build' | 'publish'
+	status: 'running' | 'success' | 'error'
+	stage: string
+	log: string
+	startedAt: number
+	endedAt?: number
+	error?: string
+}
+
+function pad(value: number) {
+	return value.toString().padStart(2, '0')
+}
+
+function formatDate(date = new Date()) {
+	return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
+function emptyPost(): EditorState {
 	return {
 		file: '',
 		title: '',
 		description: '',
-		date: formatInputDate(),
+		date: formatDate(),
 		categoryText: '随笔',
 		tagText: '',
 		slug: '',
@@ -33,19 +59,21 @@ function emptyPost() {
 	}
 }
 
-const status = ref('')
-const actionStatus = ref('')
-const actionBusy = ref<'build' | 'push' | ''>('')
-const saving = ref(false)
 const section = ref<SectionKey>('posts')
-const selectedFile = ref('')
 const search = ref('')
-const selectedCategory = ref('')
-const selectedTag = ref('')
 const editorOpen = ref(false)
-const editorMode = ref<EditorMode>('write')
+const saving = ref(false)
+const actionBusy = ref<'build' | 'publish' | ''>('')
+const actionStep = ref('')
+const actionElapsed = ref(0)
+const actionLog = ref('')
+const toastMessage = ref('')
+const toastType = ref<ToastType>('success')
+const theme = ref<'light' | 'dark'>('light')
 const textareaRef = ref<HTMLTextAreaElement>()
-const editor = reactive(emptyPost())
+const editor = reactive<EditorState>(emptyPost())
+const confirmPost = ref<LocalPost>()
+let actionTimer: ReturnType<typeof window.setInterval> | undefined
 
 const { data, pending, refresh } = await useFetch<{ posts: LocalPost[] }>('/api/local-posts', {
 	default: () => ({ posts: [] }),
@@ -53,12 +81,19 @@ const { data, pending, refresh } = await useFetch<{ posts: LocalPost[] }>('/api/
 })
 
 const posts = computed(() => data.value?.posts || [])
+const publishedPosts = computed(() => posts.value.filter(post => !post.draft))
+const draftPosts = computed(() => posts.value.filter(post => post.draft))
+
+const totalWords = computed(() => posts.value.reduce((sum, post) => {
+	return sum + stripMarkdown(post.body).length
+}, 0))
 
 const categories = computed(() => {
 	const map = new Map<string, number>()
 	for (const post of posts.value) {
-		for (const category of post.categories.length ? post.categories : ['未分类'])
-			map.set(category, (map.get(category) || 0) + 1)
+		const names = post.categories.length ? post.categories : ['未分类']
+		for (const name of names)
+			map.set(name, (map.get(name) || 0) + 1)
 	}
 	return [...map.entries()].map(([name, count]) => ({ name, count }))
 })
@@ -72,28 +107,65 @@ const tags = computed(() => {
 	return [...map.entries()].map(([name, count]) => ({ name, count }))
 })
 
-const filteredPosts = computed(() => {
+const visiblePosts = computed(() => {
 	const keyword = search.value.trim().toLowerCase()
-	return posts.value.filter((post) => {
-		const matchesKeyword = !keyword || [
+	const base = section.value === 'drafts' ? draftPosts.value : posts.value
+	return base.filter((post) => {
+		if (!keyword)
+			return true
+
+		return [
 			post.title,
 			post.description,
 			post.file,
 			post.categories.join(' '),
 			post.tags.join(' '),
 		].some(value => value.toLowerCase().includes(keyword))
-		const matchesCategory = !selectedCategory.value || post.categories.includes(selectedCategory.value)
-		const matchesTag = !selectedTag.value || post.tags.includes(selectedTag.value)
-		return matchesKeyword && matchesCategory && matchesTag
 	})
 })
 
-const previewHtml = computed(() => renderMarkdown(editor.content))
+const pageTitle = computed(() => {
+	if (section.value === 'drafts')
+		return '草稿箱'
+	if (section.value === 'categories')
+		return '分类'
+	if (section.value === 'tags')
+		return '标签'
+	if (section.value === 'deploy')
+		return '发布部署'
+	return '所有文章'
+})
 
 useSeoMeta({
 	title: '文章管理',
 	robots: 'noindex,nofollow',
 })
+
+onMounted(() => {
+	const savedTheme = localStorage.getItem('blog-manager-theme')
+	theme.value = savedTheme === 'dark' ? 'dark' : 'light'
+	void (async () => {
+		const result = await $fetch<{ task: LocalActionTask | null }>('/api/local-actions')
+		applyActionTask(result.task)
+		if (result.task?.status === 'running')
+			actionTimer = window.setInterval(pollActionTask, 1000)
+	})()
+})
+
+function setSection(next: SectionKey) {
+	section.value = next
+	editorOpen.value = false
+	search.value = ''
+}
+
+function showToast(message: string, type: ToastType = 'success') {
+	toastMessage.value = message
+	toastType.value = type
+	window.setTimeout(() => {
+		if (toastMessage.value === message)
+			toastMessage.value = ''
+	}, 3000)
+}
 
 function splitText(value: string) {
 	return value
@@ -102,50 +174,40 @@ function splitText(value: string) {
 		.filter(Boolean)
 }
 
-function resetEditor() {
+function stripMarkdown(value: string) {
+	return value
+		.replace(/```[\s\S]*?```/g, '')
+		.replace(/!\[[^\]]*\]\([^)]+\)/g, '')
+		.replace(/\[[^\]]+\]\([^)]+\)/g, '')
+		.replace(/[#>*_`~-]/g, '')
+		.replace(/\s+/g, '')
+}
+
+function postSummary(post: LocalPost) {
+	const source = post.description || stripMarkdown(post.body)
+	return source ? source.slice(0, 130) : '还没有摘要。'
+}
+
+function openNewPost() {
 	Object.assign(editor, emptyPost())
-	selectedFile.value = ''
-	status.value = '正在创建新文章'
 	editorOpen.value = true
-	editorMode.value = 'write'
 	nextTick(() => textareaRef.value?.focus())
 }
 
-function editPost(post: LocalPost) {
-	selectedFile.value = post.file
+function openPost(post: LocalPost) {
 	Object.assign(editor, {
 		file: post.file,
 		title: post.title,
 		description: post.description,
-		date: post.date || formatInputDate(),
-		categoryText: post.categories.join(' '),
-		tagText: post.tags.join(' '),
+		date: post.date ? post.date.slice(0, 10) : formatDate(),
+		categoryText: post.categories.join(', ') || '随笔',
+		tagText: post.tags.join(', '),
 		slug: '',
 		content: post.body.trimStart(),
 		draft: post.draft,
 	})
-	status.value = `正在编辑 ${post.file}`
 	editorOpen.value = true
-}
-
-function showPostsByCategory(name: string) {
-	section.value = 'posts'
-	selectedCategory.value = name
-	selectedTag.value = ''
-	editorOpen.value = false
-}
-
-function showPostsByTag(name: string) {
-	section.value = 'posts'
-	selectedTag.value = name
-	selectedCategory.value = ''
-	editorOpen.value = false
-}
-
-function clearFilters() {
-	selectedCategory.value = ''
-	selectedTag.value = ''
-	search.value = ''
+	nextTick(() => textareaRef.value?.focus())
 }
 
 function insertMarkdown(before: string, after = '', placeholder = '文字') {
@@ -156,8 +218,7 @@ function insertMarkdown(before: string, after = '', placeholder = '文字') {
 	const start = textarea.selectionStart
 	const end = textarea.selectionEnd
 	const selected = editor.content.slice(start, end) || placeholder
-	const next = `${editor.content.slice(0, start)}${before}${selected}${after}${editor.content.slice(end)}`
-	editor.content = next
+	editor.content = `${editor.content.slice(0, start)}${before}${selected}${after}${editor.content.slice(end)}`
 
 	nextTick(() => {
 		textarea.focus()
@@ -166,104 +227,79 @@ function insertMarkdown(before: string, after = '', placeholder = '文字') {
 	})
 }
 
-function insertBlock(prefix: string, placeholder = '内容') {
+function insertPrefix(prefix: string) {
 	const textarea = textareaRef.value
 	if (!textarea)
 		return
 
 	const start = textarea.selectionStart
-	const end = textarea.selectionEnd
-	const selected = editor.content.slice(start, end) || placeholder
-	const needsBreak = start > 0 && editor.content[start - 1] !== '\n'
-	const block = `${needsBreak ? '\n' : ''}${prefix}${selected}`
-	editor.content = `${editor.content.slice(0, start)}${block}${editor.content.slice(end)}`
+	const lineStart = editor.content.lastIndexOf('\n', start - 1) + 1
+	editor.content = `${editor.content.slice(0, lineStart)}${prefix}${editor.content.slice(lineStart)}`
 
-	nextTick(() => textarea.focus())
+	nextTick(() => {
+		textarea.focus()
+		textarea.selectionStart = start + prefix.length
+		textarea.selectionEnd = start + prefix.length
+	})
 }
 
 function insertLink() {
-	insertMarkdown('[', '](https://)', '链接文字')
+	insertMarkdown('[', '](url)', '链接文字')
 }
 
 function insertImage() {
-	insertBlock('![图片描述](', '/image.jpg)')
+	insertMarkdown('![', '](image-url)', '图片描述')
 }
 
-function escapeHtml(value: string) {
-	return value
-		.replaceAll('&', '&amp;')
-		.replaceAll('<', '&lt;')
-		.replaceAll('>', '&gt;')
+function insertHr() {
+	const textarea = textareaRef.value
+	if (!textarea)
+		return
+
+	const start = textarea.selectionStart
+	const prefix = start > 0 && editor.content[start - 1] !== '\n' ? '\n' : ''
+	editor.content = `${editor.content.slice(0, start)}${prefix}---\n${editor.content.slice(start)}`
+	nextTick(() => textarea.focus())
 }
 
-function renderInline(value: string) {
-	return escapeHtml(value)
-		.replace(/`([^`]+)`/g, '<code>$1</code>')
-		.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-		.replace(/\*([^*]+)\*/g, '<em>$1</em>')
-		.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
-}
-
-function renderMarkdown(markdown: string) {
-	const lines = markdown.split(/\r?\n/)
-	const html: string[] = []
-	let inList = false
+function smartParagraphs(value: string) {
+	const lines = value.split('\n')
+	const result: string[] = []
+	let inCode = false
 
 	for (const line of lines) {
-		if (/^###\s+/.test(line)) {
-			if (inList) {
-				html.push('</ul>')
-				inList = false
-			}
-			html.push(`<h3>${renderInline(line.replace(/^###\s+/, ''))}</h3>`)
+		const trimmed = line.trim()
+		if (trimmed.startsWith('```')) {
+			inCode = !inCode
+			result.push(line)
 			continue
 		}
 
-		if (/^##\s+/.test(line)) {
-			if (inList) {
-				html.push('</ul>')
-				inList = false
-			}
-			html.push(`<h2>${renderInline(line.replace(/^##\s+/, ''))}</h2>`)
+		if (inCode || !trimmed) {
+			result.push(line)
 			continue
 		}
 
-		if (/^#\s+/.test(line)) {
-			if (inList) {
-				html.push('</ul>')
-				inList = false
-			}
-			html.push(`<h1>${renderInline(line.replace(/^#\s+/, ''))}</h1>`)
-			continue
-		}
+		const isMarker = /^(?:#{1,6}\s|>\s|[-*+]\s|\d+\.\s|---)/.test(trimmed)
+		const previous = result.at(-1)?.trim() || ''
+		const previousIsMarker = /^(?:#{1,6}\s|>\s|[-*+]\s|\d+\.\s|---|```)/.test(previous)
+		if (previous && !previousIsMarker && !isMarker)
+			result.push('')
 
-		if (/^-\s+/.test(line)) {
-			if (!inList) {
-				html.push('<ul>')
-				inList = true
-			}
-			html.push(`<li>${renderInline(line.replace(/^-\s+/, ''))}</li>`)
-			continue
-		}
-
-		if (inList) {
-			html.push('</ul>')
-			inList = false
-		}
-
-		if (line.trim())
-			html.push(`<p>${renderInline(line)}</p>`)
+		result.push(line)
 	}
 
-	if (inList)
-		html.push('</ul>')
-
-	return html.join('')
+	return result.join('\n')
 }
 
-async function savePost() {
+async function savePost(isDraft: boolean) {
+	if (!editor.title.trim()) {
+		showToast('标题不能为空', 'error')
+		return
+	}
+
 	saving.value = true
-	status.value = '正在保存...'
+	editor.draft = isDraft
 
 	try {
 		const result = await $fetch<{ file: string }>('/api/local-posts', {
@@ -275,792 +311,1205 @@ async function savePost() {
 				date: editor.date,
 				categories: splitText(editor.categoryText),
 				tags: splitText(editor.tagText),
-				draft: editor.draft,
+				draft: isDraft,
 				slug: editor.slug,
-				content: editor.content,
+				content: smartParagraphs(editor.content),
 			},
 		})
 
 		await refresh()
 		editor.file = result.file
-		selectedFile.value = result.file
-		status.value = `已保存到 content/posts/${result.file}`
+		editorOpen.value = false
+		section.value = isDraft ? 'drafts' : 'posts'
+		showToast(isDraft ? '草稿已保存' : '文章已发布')
 	}
 	catch (error) {
-		status.value = error instanceof Error ? error.message : '保存失败'
+		showToast(error instanceof Error ? error.message : '保存失败', 'error')
 	}
 	finally {
 		saving.value = false
 	}
 }
 
-async function runLocalAction(action: 'build' | 'push') {
+async function deletePost(post: LocalPost) {
+	try {
+		await $fetch('/api/local-posts', {
+			method: 'DELETE',
+			body: { file: post.file },
+		})
+		await refresh()
+		confirmPost.value = undefined
+		showToast('文章已删除')
+	}
+	catch (error) {
+		showToast(error instanceof Error ? error.message : '删除失败', 'error')
+	}
+}
+
+function stopActionPolling() {
+	if (!actionTimer)
+		return
+
+	window.clearInterval(actionTimer)
+	actionTimer = undefined
+}
+
+function applyActionTask(task: LocalActionTask | null) {
+	if (!task)
+		return
+
+	actionLog.value = task.log
+	actionStep.value = task.stage
+	actionElapsed.value = Math.floor(((task.endedAt || Date.now()) - task.startedAt) / 1000)
+	actionBusy.value = task.status === 'running' ? task.action : ''
+
+	if (task.status === 'success') {
+		stopActionPolling()
+		showToast(task.action === 'publish' ? '构建和推送完成' : '构建完成')
+	}
+
+	if (task.status === 'error') {
+		stopActionPolling()
+		showToast(task.error || '操作失败，请查看日志', 'error')
+	}
+}
+
+async function pollActionTask() {
+	try {
+		const result = await $fetch<{ task: LocalActionTask | null }>('/api/local-actions')
+		applyActionTask(result.task)
+	}
+	catch (error) {
+		stopActionPolling()
+		actionBusy.value = ''
+		actionLog.value += `\n${error instanceof Error ? error.message : '读取任务状态失败'}`
+		showToast('操作失败，请查看日志', 'error')
+	}
+}
+
+async function runAction(action: 'build' | 'publish') {
+	stopActionPolling()
 	actionBusy.value = action
-	actionStatus.value = action === 'build' ? '正在构建站点...' : '正在提交并推送...'
+	actionStep.value = '正在启动任务'
+	actionElapsed.value = 0
+	actionLog.value = '正在启动后台任务...\n'
 
 	try {
-		const result = await $fetch<{ message: string, output: string }>('/api/local-actions', {
+		const result = await $fetch<{ task: LocalActionTask }>('/api/local-actions', {
 			method: 'POST',
 			body: {
 				action,
-				message: editor.title ? `publish ${editor.title}` : undefined,
+				message: `update posts ${new Date().toISOString().slice(0, 10)}`,
 			},
 		})
-
-		actionStatus.value = result.output ? `${result.message}\n${result.output}` : result.message
+		applyActionTask(result.task)
+		if (result.task.status === 'running')
+			actionTimer = window.setInterval(pollActionTask, 1000)
 	}
 	catch (error) {
-		actionStatus.value = error instanceof Error ? error.message : '操作失败'
-	}
-	finally {
 		actionBusy.value = ''
+		actionLog.value += `\n${error instanceof Error ? error.message : '启动任务失败'}`
+		showToast('启动任务失败，请查看日志', 'error')
 	}
+}
+
+function toggleTheme() {
+	theme.value = theme.value === 'dark' ? 'light' : 'dark'
+	localStorage.setItem('blog-manager-theme', theme.value)
 }
 </script>
 
 <template>
-<div class="desk">
-	<aside class="sidebar">
-		<div class="window-dots">
-			<span />
-			<span />
-			<span />
+<div class="admin" :data-theme="theme">
+	<aside v-if="!editorOpen" class="sidebar">
+		<div class="sidebar-brand">
+			<span class="brand-mark">文</span>
+			<strong>文章管理</strong>
 		</div>
 
-		<div class="brand">
-			<div class="brand-mark">
-				文
-			</div>
-			<strong>本地写作</strong>
-		</div>
-
-		<nav>
-			<button :class="{ active: section === 'posts' }" type="button" @click="section = 'posts'; editorOpen = false">
-				<Icon name="tabler:file-text" />
-				<span>文章</span>
+		<nav class="nav-list">
+			<button :class="{ active: section === 'posts' }" type="button" @click="setSection('posts')">
+				<Icon name="tabler:layout-grid" />
+				<span>所有文章</span>
 				<b>{{ posts.length }}</b>
 			</button>
-			<button :class="{ active: section === 'categories' }" type="button" @click="section = 'categories'; editorOpen = false">
+			<button :class="{ active: section === 'drafts' }" type="button" @click="setSection('drafts')">
+				<Icon name="tabler:edit" />
+				<span>草稿箱</span>
+				<b>{{ draftPosts.length }}</b>
+			</button>
+			<div class="nav-divider" />
+			<button :class="{ active: section === 'categories' }" type="button" @click="setSection('categories')">
 				<Icon name="tabler:folder" />
 				<span>分类</span>
 				<b>{{ categories.length }}</b>
 			</button>
-			<button :class="{ active: section === 'tags' }" type="button" @click="section = 'tags'; editorOpen = false">
+			<button :class="{ active: section === 'tags' }" type="button" @click="setSection('tags')">
 				<Icon name="tabler:tags" />
 				<span>标签</span>
 				<b>{{ tags.length }}</b>
 			</button>
+			<div class="nav-divider" />
+			<button :class="{ active: section === 'deploy' }" type="button" @click="setSection('deploy')">
+				<Icon name="tabler:rocket" />
+				<span>发布部署</span>
+			</button>
 		</nav>
 
-		<div class="sidebar-actions">
-			<a class="ghost-action" href="/" target="_blank">
+		<div class="nav-footer">
+			<a class="nav-action" href="/" target="_blank">
 				<Icon name="tabler:eye" />
-				预览
+				预览站点
 			</a>
-			<button class="sync-action" type="button" :disabled="Boolean(actionBusy)" @click="runLocalAction('push')">
-				<Icon :name="actionBusy === 'push' ? 'tabler:loader-2' : 'tabler:rocket'" />
-				{{ actionBusy === 'push' ? '同步中' : '同步' }}
-			</button>
-			<button class="ghost-action" type="button" :disabled="Boolean(actionBusy)" @click="runLocalAction('build')">
-				<Icon :name="actionBusy === 'build' ? 'tabler:loader-2' : 'tabler:hammer'" />
-				{{ actionBusy === 'build' ? '构建中' : '构建站点' }}
-			</button>
+			<span>奕者月生 · Nuxt Content</span>
 		</div>
 	</aside>
 
-	<main class="main">
+	<main v-if="!editorOpen" class="main">
 		<header class="topbar">
-			<div class="search-box">
-				<Icon name="tabler:search" />
-				<input v-model="search" placeholder="搜索文章、分类、标签">
+			<h1>{{ pageTitle }}</h1>
+			<div class="topbar-actions">
+				<button class="btn btn-outline btn-sm" type="button" @click="refresh()">
+					<Icon name="tabler:refresh" />
+					刷新
+				</button>
+				<button class="btn btn-primary" type="button" @click="openNewPost">
+					<Icon name="tabler:plus" />
+					写文章
+				</button>
 			</div>
-			<button class="new-button" type="button" @click="resetEditor">
-				<Icon name="tabler:plus" />
-				新建
-			</button>
 		</header>
 
-		<section v-if="!editorOpen" class="content-board">
-			<div v-if="section === 'posts'" class="post-list-view">
-				<div class="board-head">
-					<div>
-						<h1>文章</h1>
-						<p>{{ filteredPosts.length }} 篇文章</p>
-					</div>
-					<button v-if="selectedCategory || selectedTag || search" type="button" @click="clearFilters">
-						清除筛选
-					</button>
+		<section v-if="section === 'posts' || section === 'drafts'" class="dashboard">
+			<div class="stats-row">
+				<div class="stat-card">
+					<strong>{{ posts.length }}</strong>
+					<span>文章总数</span>
 				</div>
+				<div class="stat-card">
+					<strong>{{ publishedPosts.length }}</strong>
+					<span>已发布</span>
+				</div>
+				<div class="stat-card">
+					<strong>{{ draftPosts.length }}</strong>
+					<span>草稿</span>
+				</div>
+				<div class="stat-card">
+					<strong>{{ (totalWords / 1000).toFixed(1) }}k</strong>
+					<span>总字数</span>
+				</div>
+			</div>
 
-				<p v-if="pending" class="empty">
-					正在读取文章...
-				</p>
+			<div class="search-bar">
+				<Icon name="tabler:search" />
+				<input v-model="search" placeholder="搜索文章标题、分类、标签..." type="search">
+			</div>
 
-				<button
-					v-for="post in filteredPosts"
+			<p v-if="pending" class="empty-state">
+				正在读取文章...
+			</p>
+			<div v-else-if="visiblePosts.length" class="posts-grid">
+				<article
+					v-for="post in visiblePosts"
 					:key="post.file"
-					class="article-card"
-					type="button"
-					@click="editPost(post)"
+					class="post-card"
+					@click="openPost(post)"
 				>
-					<span class="select-box" />
-					<div>
+					<div class="post-card-header">
 						<h2>{{ post.title || '未命名文章' }}</h2>
-						<div class="meta-row">
-							<span :class="post.draft ? 'draft-dot' : 'published-dot'" />
+						<span :class="post.draft ? 'badge badge-draft' : 'badge badge-published'">
 							{{ post.draft ? '草稿' : '已发布' }}
-							<i />
-							<Icon name="tabler:calendar" />
-							{{ post.date || '未设置日期' }}
-							<i />
-							<Icon name="tabler:folder" />
-							{{ post.categories[0] || '未分类' }}
-						</div>
-						<div v-if="post.tags.length" class="tag-row">
-							<span v-for="tag in post.tags" :key="tag">{{ tag }}</span>
-						</div>
+						</span>
 					</div>
-				</button>
+					<p>{{ postSummary(post) }}</p>
+					<div class="post-card-meta">
+						<span><Icon name="tabler:calendar" />{{ post.date || '未设置日期' }}</span>
+						<span><Icon name="tabler:file-text" />{{ stripMarkdown(post.body).length }} 字</span>
+					</div>
+					<div class="post-tags">
+						<span v-for="tag in post.tags.slice(0, 4)" :key="tag">#{{ tag }}</span>
+					</div>
+					<div class="post-card-actions" @click.stop>
+						<button class="btn btn-outline btn-sm" type="button" @click="openPost(post)">
+							编辑
+						</button>
+						<button class="btn btn-danger btn-sm" type="button" @click="confirmPost = post">
+							删除
+						</button>
+					</div>
+				</article>
 			</div>
-
-			<div v-else-if="section === 'categories'" class="taxonomy-view">
-				<div class="board-head">
-					<div>
-						<h1>分类</h1>
-						<p>点击分类查看对应文章</p>
-					</div>
-				</div>
-				<button v-for="item in categories" :key="item.name" class="taxonomy-card" type="button" @click="showPostsByCategory(item.name)">
-					<Icon name="tabler:folder" />
-					<strong>{{ item.name }}</strong>
-					<span>{{ item.count }} 篇</span>
-				</button>
-			</div>
-
-			<div v-else class="taxonomy-view">
-				<div class="board-head">
-					<div>
-						<h1>标签</h1>
-						<p>点击标签查看对应文章</p>
-					</div>
-				</div>
-				<button v-for="item in tags" :key="item.name" class="taxonomy-card" type="button" @click="showPostsByTag(item.name)">
-					<Icon name="tabler:tag" />
-					<strong>{{ item.name }}</strong>
-					<span>{{ item.count }} 篇</span>
+			<div v-else class="empty-state">
+				<h2>{{ section === 'drafts' ? '没有草稿' : '还没有文章' }}</h2>
+				<p>{{ section === 'drafts' ? '保存为草稿的文章会出现在这里。' : '开始写第一篇文章吧。' }}</p>
+				<button v-if="section === 'posts'" class="btn btn-primary" type="button" @click="openNewPost">
+					写文章
 				</button>
 			</div>
 		</section>
 
-		<section v-else class="editor-shell">
-			<header class="editor-head">
-				<button class="back-button" type="button" @click="editorOpen = false">
-					<Icon name="tabler:arrow-left" />
-				</button>
-				<input v-model="editor.title" class="title-input" required placeholder="文章标题">
-				<div class="mode-tabs">
-					<button :class="{ active: editorMode === 'write' }" type="button" @click="editorMode = 'write'">
-						写作
+		<section v-else-if="section === 'categories'" class="taxonomy-grid">
+			<button v-for="item in categories" :key="item.name" class="taxonomy-card" type="button" @click="section = 'posts'; search = item.name">
+				<Icon name="tabler:folder" />
+				<strong>{{ item.name }}</strong>
+				<span>{{ item.count }} 篇</span>
+			</button>
+		</section>
+
+		<section v-else-if="section === 'tags'" class="taxonomy-grid">
+			<button v-for="item in tags" :key="item.name" class="taxonomy-card" type="button" @click="section = 'posts'; search = item.name">
+				<Icon name="tabler:tag" />
+				<strong>{{ item.name }}</strong>
+				<span>{{ item.count }} 篇</span>
+			</button>
+		</section>
+
+		<section v-else class="deploy-panel">
+			<div class="deploy-card">
+				<h2>发布到仓库</h2>
+				<p>“仅构建”会生成静态站点；“一键发布”会先构建，再提交并推送到当前 Git 远程仓库。</p>
+				<div class="deploy-actions">
+					<button class="btn btn-primary" type="button" :disabled="Boolean(actionBusy)" @click="runAction('build')">
+						<Icon :name="actionBusy === 'build' ? 'tabler:loader-2' : 'tabler:hammer'" />
+						{{ actionBusy === 'build' ? '构建中' : '仅构建' }}
 					</button>
-					<button :class="{ active: editorMode === 'split' }" type="button" @click="editorMode = 'split'">
-						分屏
-					</button>
-					<button :class="{ active: editorMode === 'preview' }" type="button" @click="editorMode = 'preview'">
-						预览
+					<button class="btn btn-success" type="button" :disabled="Boolean(actionBusy)" @click="runAction('publish')">
+						<Icon :name="actionBusy === 'publish' ? 'tabler:loader-2' : 'tabler:send'" />
+						{{ actionBusy === 'publish' ? '发布中' : '一键发布' }}
 					</button>
 				</div>
-			</header>
-
-			<div class="meta-panel">
-				<label>
-					<span>摘要</span>
-					<input v-model="editor.description" placeholder="一句话摘要，可留空">
-				</label>
-				<label>
-					<span>日期</span>
-					<input v-model="editor.date">
-				</label>
-				<label>
-					<span>分类</span>
-					<input v-model="editor.categoryText" placeholder="随笔">
-				</label>
-				<label>
-					<span>标签</span>
-					<input v-model="editor.tagText" placeholder="用空格或逗号分隔">
-				</label>
-				<label>
-					<span>文件名</span>
-					<input v-model="editor.slug" :disabled="Boolean(editor.file)" placeholder="留空自动生成">
-				</label>
-				<label class="draft-toggle">
-					<input v-model="editor.draft" type="checkbox">
-					<span>保存为草稿</span>
-				</label>
+				<p v-if="actionBusy" class="running-hint">
+					{{ actionStep }}，已等待 {{ actionElapsed }} 秒。请不要重复点击，结束后会自动恢复按钮。
+				</p>
 			</div>
-
-			<div class="markdown-toolbar">
-				<button type="button" title="标题" @click="insertBlock('## ', '标题')">
-					<Icon name="tabler:heading" />
-				</button>
-				<button type="button" title="粗体" @click="insertMarkdown('**', '**')">
-					<Icon name="tabler:bold" />
-				</button>
-				<button type="button" title="斜体" @click="insertMarkdown('*', '*')">
-					<Icon name="tabler:italic" />
-				</button>
-				<button type="button" title="引用" @click="insertBlock('> ', '引用')">
-					<Icon name="tabler:blockquote" />
-				</button>
-				<button type="button" title="列表" @click="insertBlock('- ', '列表项')">
-					<Icon name="tabler:list" />
-				</button>
-				<button type="button" title="代码" @click="insertMarkdown('`', '`', 'code')">
-					<Icon name="tabler:code" />
-				</button>
-				<button type="button" title="链接" @click="insertLink">
-					<Icon name="tabler:link" />
-				</button>
-				<button type="button" title="图片" @click="insertImage">
-					<Icon name="tabler:photo" />
-				</button>
-			</div>
-
-			<div class="writer-grid" :class="`mode-${editorMode}`">
-				<textarea
-					v-show="editorMode !== 'preview'"
-					ref="textareaRef"
-					v-model="editor.content"
-					placeholder="像发 QQ 空间一样，把想写的话写在这里。可以用上方按钮插入 Markdown。"
-				/>
-				<article v-show="editorMode !== 'write'" class="markdown-preview" v-html="previewHtml" />
-			</div>
-
-			<footer class="editor-actions">
-				<div class="status-stack">
-					<p>{{ status || '写完后先保存，再构建或同步。' }}</p>
-					<pre v-if="actionStatus">{{ actionStatus }}</pre>
-				</div>
-				<button class="save-button" type="button" :disabled="saving" @click="savePost">
-					<Icon :name="saving ? 'tabler:loader-2' : 'tabler:device-floppy'" />
-					{{ saving ? '保存中' : '保存文章' }}
-				</button>
-			</footer>
+			<pre v-if="actionLog" class="log-panel">{{ actionLog }}</pre>
 		</section>
 	</main>
+
+	<main v-else class="editor-page">
+		<header class="page-header">
+			<div class="page-header-left">
+				<button class="btn btn-icon btn-outline" type="button" title="返回管理面板" @click="editorOpen = false">
+					<Icon name="tabler:chevron-left" />
+				</button>
+				<h1>{{ editor.file ? '编辑文章' : '写文章' }}</h1>
+			</div>
+			<div class="page-header-right">
+				<button class="btn btn-outline" type="button" :disabled="saving" @click="savePost(true)">
+					<Icon name="tabler:device-floppy" />
+					保存草稿
+				</button>
+				<button class="btn btn-primary" type="button" :disabled="saving" @click="savePost(false)">
+					<Icon name="tabler:rocket" />
+					发布
+				</button>
+			</div>
+		</header>
+
+		<div class="page-body">
+			<div class="form-group">
+				<input v-model="editor.title" class="edit-title" placeholder="文章标题..." autofocus>
+			</div>
+
+			<div class="form-row">
+				<label class="form-group">
+					<span>日期</span>
+					<input v-model="editor.date" type="date">
+				</label>
+				<label class="form-group">
+					<span>状态</span>
+					<select v-model="editor.draft">
+						<option :value="false">发布</option>
+						<option :value="true">草稿</option>
+					</select>
+				</label>
+			</div>
+
+			<div class="form-row">
+				<label class="form-group">
+					<span>标签，逗号分隔</span>
+					<input v-model="editor.tagText" placeholder="例如：技术, 生活">
+				</label>
+				<label class="form-group">
+					<span>分类，逗号分隔</span>
+					<input v-model="editor.categoryText" placeholder="例如：公告">
+				</label>
+			</div>
+
+			<label v-if="!editor.file" class="form-group">
+				<span>文件名，可留空自动生成</span>
+				<input v-model="editor.slug" placeholder="my-post-slug">
+			</label>
+
+			<label class="form-group">
+				<span>摘要描述</span>
+				<textarea v-model="editor.description" rows="2" placeholder="简短描述..." />
+			</label>
+
+			<div class="form-group">
+				<span class="label-text">正文，Markdown</span>
+				<div class="md-toolbar">
+					<button class="btn-heading" title="一级标题" type="button" @click="insertPrefix('# ')">
+						H1
+					</button>
+					<button class="btn-heading" title="二级标题" type="button" @click="insertPrefix('## ')">
+						H2
+					</button>
+					<button class="btn-heading" title="三级标题" type="button" @click="insertPrefix('### ')">
+						H3
+					</button>
+					<span class="md-sep" />
+					<button title="粗体" type="button" @click="insertMarkdown('**', '**')">
+						<b>B</b>
+					</button>
+					<button title="斜体" type="button" @click="insertMarkdown('*', '*')">
+						<i>I</i>
+					</button>
+					<button title="行内代码" type="button" @click="insertMarkdown('`', '`', 'code')">
+						&lt;/&gt;
+					</button>
+					<button title="链接" type="button" @click="insertLink">
+						<Icon name="tabler:link" />
+					</button>
+					<span class="md-sep" />
+					<button title="引用" type="button" @click="insertPrefix('> ')">
+						<Icon name="tabler:blockquote" />
+					</button>
+					<button title="无序列表" type="button" @click="insertPrefix('- ')">
+						<Icon name="tabler:list" />
+					</button>
+					<button title="有序列表" type="button" @click="insertPrefix('1. ')">
+						1.
+					</button>
+					<button title="分隔线" type="button" @click="insertHr">
+						--
+					</button>
+					<button title="图片" type="button" @click="insertImage">
+						<Icon name="tabler:photo" />
+					</button>
+				</div>
+				<textarea
+					ref="textareaRef"
+					v-model="editor.content"
+					class="edit-content"
+					placeholder="开始写吧... 支持 Markdown 格式。选中文字再点工具栏按钮，可以快速格式化。"
+					@keydown.ctrl.s.prevent="savePost(editor.draft)"
+					@keydown.meta.s.prevent="savePost(editor.draft)"
+				/>
+			</div>
+		</div>
+	</main>
+
+	<button class="btn-theme" type="button" title="切换主题" @click="toggleTheme">
+		<Icon :name="theme === 'dark' ? 'tabler:moon' : 'tabler:sun'" />
+	</button>
+
+	<div v-if="confirmPost" class="confirm-overlay" @click.self="confirmPost = undefined">
+		<div class="confirm-box">
+			<h2>删除文章</h2>
+			<p>确定删除「{{ confirmPost.title || confirmPost.file }}」吗？这个操作不能撤销。</p>
+			<div class="confirm-actions">
+				<button class="btn btn-outline" type="button" @click="confirmPost = undefined">
+					取消
+				</button>
+				<button class="btn btn-danger" type="button" @click="deletePost(confirmPost)">
+					确认删除
+				</button>
+			</div>
+		</div>
+	</div>
+
+	<div v-if="toastMessage" :class="`toast toast-${toastType}`">
+		{{ toastMessage }}
+	</div>
 </div>
 </template>
 
 <style scoped lang="scss">
-.desk {
-	display: grid;
-	grid-template-columns: 17rem minmax(0, 1fr);
+.admin {
+	--bg: #f0f2f5;
+	--surface: #fff;
+	--surface2: #f7f8fa;
+	--text: #1a1a2e;
+	--text2: #666;
+	--text3: #999;
+	--border: #e8e8ec;
+	--accent: #4f6ef7;
+	--accent-hover: #3d5ce5;
+	--danger: #e74c3c;
+	--danger-hover: #c0392b;
+	--success: #27ae60;
+	--warning: #f39c12;
+	--shadow: 0 1px 3px rgba(0, 0, 0, 0.06), 0 1px 2px rgba(0, 0, 0, 0.04);
+	--shadow-lg: 0 10px 40px rgba(0, 0, 0, 0.1);
+	--radius: 12px;
+	--radius-sm: 8px;
+	--transition: 0.2s cubic-bezier(0.4, 0, 0.2, 1);
+
+	display: flex;
 	width: 100vw;
 	min-height: 100vh;
-	background: #f5efe4;
-	color: #413d38;
+	background: var(--bg);
+	color: var(--text);
+	font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+	transition: background var(--transition), color var(--transition);
+}
+
+.admin[data-theme="dark"] {
+	--bg: #0f0f18;
+	--surface: #1a1a28;
+	--surface2: #222236;
+	--text: #e8e8f0;
+	--text2: #a0a0b8;
+	--text3: #666680;
+	--border: #2a2a3e;
+	--shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+	--shadow-lg: 0 10px 40px rgba(0, 0, 0, 0.4);
 }
 
 button,
 input,
-textarea {
+textarea,
+select {
 	font: inherit;
 }
 
+button {
+	border: 0;
+	cursor: pointer;
+}
+
 .sidebar {
+	position: sticky;
+	top: 0;
+	z-index: 10;
 	display: flex;
 	flex-direction: column;
-	min-height: 100vh;
-	padding: 1rem 0.9rem;
-	background: #ebe5d7;
+	gap: 8px;
+	width: 240px;
+	height: 100vh;
+	padding: 24px 16px;
+	border-right: 1px solid var(--border);
+	background: var(--surface);
 }
 
-.window-dots {
+.sidebar-brand {
 	display: flex;
-	gap: 0.55rem;
-	margin: 0.2rem 0 2rem;
-
-	span {
-		width: 0.8rem;
-		height: 0.8rem;
-		border-radius: 50%;
-		background: #ff5c55;
-
-		&:nth-child(2) {
-			background: #ffc142;
-		}
-
-		&:nth-child(3) {
-			background: #28c840;
-		}
-	}
-}
-
-.brand {
-	display: grid;
-	place-items: center;
-	gap: 0.7rem;
-	margin-bottom: 2.2rem;
-	color: #2e2a26;
+	align-items: center;
+	gap: 10px;
+	margin-bottom: 16px;
+	padding: 8px 12px;
+	color: var(--accent);
+	font-size: 20px;
+	font-weight: 700;
 }
 
 .brand-mark {
 	display: grid;
 	place-items: center;
-	width: 4rem;
-	height: 4rem;
-	border: 0.25rem solid #161411;
-	border-radius: 50%;
-	background: #ffd62e;
-	font-size: 1.5rem;
-	font-weight: 900;
+	width: 30px;
+	height: 30px;
+	border-radius: 9px;
+	background: var(--accent);
+	color: #fff;
+	font-weight: 800;
 }
 
-nav {
+.nav-list {
 	display: grid;
-	gap: 0.5rem;
+	gap: 4px;
 
 	button {
 		display: grid;
-		grid-template-columns: 1.3rem 1fr auto;
+		grid-template-columns: 20px 1fr auto;
 		align-items: center;
-		gap: 0.8rem;
+		gap: 10px;
 		width: 100%;
-		padding: 0.95rem 1rem;
-		border-radius: 8px;
+		padding: 10px 12px;
+		border-radius: var(--radius-sm);
+		background: transparent;
+		color: var(--text2);
 		text-align: left;
-		color: #6d675f;
+		transition: all var(--transition);
 
-		&.active,
 		&:hover {
-			background: #ead9c5;
-			color: #dc7944;
+			background: var(--surface2);
+			color: var(--text);
+		}
+
+		&.active {
+			background: var(--accent);
+			color: #fff;
 		}
 
 		b {
+			font-size: 13px;
 			font-weight: 500;
-			color: #a69d92;
 		}
 	}
 }
 
-.sidebar-actions {
+.nav-divider {
+	height: 1px;
+	margin: 8px 0;
+	background: var(--border);
+}
+
+.nav-footer {
 	display: grid;
-	gap: 0.7rem;
+	gap: 12px;
 	margin-top: auto;
+	padding: 8px 12px;
+	color: var(--text3);
+	font-size: 12px;
 }
 
-.ghost-action,
-.sync-action {
-	display: flex;
+.nav-action {
+	display: inline-flex;
 	align-items: center;
-	justify-content: center;
-	gap: 0.45rem;
-	height: 2.8rem;
-	border-radius: 999px;
-}
-
-.ghost-action {
-	border: 1px solid #e2cdb8;
-	background: #fffbf4;
-}
-
-.sync-action {
-	background: #dd7c45;
-	font-weight: 800;
-	color: white;
+	gap: 8px;
+	color: var(--text2);
+	text-decoration: none;
 }
 
 .main {
-	display: flex;
-	flex-direction: column;
-	min-width: 0;
-}
-
-.topbar {
-	display: flex;
-	align-items: center;
-	justify-content: flex-end;
-	gap: 0.8rem;
-	height: 4.4rem;
-	padding: 0 1.8rem;
-	border-bottom: 1px solid #e3d9c9;
-	background: #f7f2e8;
-}
-
-.search-box {
-	display: flex;
-	align-items: center;
-	gap: 0.55rem;
-	width: min(24rem, 52vw);
-	height: 2.6rem;
-	padding: 0 0.8rem;
-	border: 1px solid #e3d2c0;
-	border-radius: 999px;
-	background: #fffaf1;
-	color: #8a8177;
-
-	input {
-		width: 100%;
-	}
-}
-
-.new-button,
-.save-button {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	gap: 0.45rem;
-	height: 2.6rem;
-	padding: 0 1rem;
-	border-radius: 999px;
-	background: #dd7c45;
-	font-weight: 800;
-	color: white;
-}
-
-.content-board,
-.editor-shell {
 	flex: 1;
-	min-height: 0;
-	padding: 1.4rem;
+	max-height: 100vh;
+	padding: 32px;
+	overflow-y: auto;
 }
 
-.board-head {
+.topbar,
+.page-header {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
-	margin-bottom: 1rem;
+}
+
+.topbar {
+	margin-bottom: 28px;
 
 	h1 {
-		font-size: 1.55rem;
+		font-size: 24px;
+		font-weight: 700;
+	}
+}
+
+.topbar-actions,
+.page-header-right,
+.deploy-actions {
+	display: flex;
+	gap: 10px;
+	flex-wrap: wrap;
+}
+
+.btn {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	padding: 10px 18px;
+	border-radius: var(--radius-sm);
+	font-size: 14px;
+	font-weight: 500;
+	transition: all var(--transition);
+
+	&:disabled {
+		cursor: not-allowed;
+		opacity: 0.6;
+	}
+}
+
+.btn-primary {
+	background: var(--accent);
+	color: #fff;
+
+	&:hover {
+		background: var(--accent-hover);
+		box-shadow: 0 4px 12px rgba(79, 110, 247, 0.35);
+		transform: translateY(-1px);
+	}
+}
+
+.btn-outline {
+	border: 1px solid var(--border);
+	background: transparent;
+	color: var(--text);
+
+	&:hover {
+		border-color: var(--accent);
+		background: var(--surface2);
+	}
+}
+
+.btn-danger {
+	background: var(--danger);
+	color: #fff;
+
+	&:hover {
+		background: var(--danger-hover);
+	}
+}
+
+.btn-success {
+	background: var(--success);
+	color: #fff;
+}
+
+.btn-sm {
+	padding: 6px 12px;
+	font-size: 13px;
+}
+
+.btn-icon {
+	width: 36px;
+	height: 36px;
+	padding: 0;
+	border-radius: 50%;
+}
+
+.stats-row {
+	display: grid;
+	grid-template-columns: repeat(4, 1fr);
+	gap: 16px;
+	margin-bottom: 28px;
+}
+
+.stat-card,
+.post-card,
+.taxonomy-card,
+.deploy-card {
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	background: var(--surface);
+	box-shadow: var(--shadow);
+	transition: all var(--transition);
+}
+
+.stat-card {
+	padding: 20px;
+
+	strong {
+		display: block;
+		color: var(--accent);
+		font-size: 32px;
+		line-height: 1.1;
+	}
+
+	span {
+		display: block;
+		margin-top: 4px;
+		color: var(--text3);
+		font-size: 13px;
+	}
+}
+
+.search-bar {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin-bottom: 20px;
+	padding: 0 14px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--surface2);
+	color: var(--text3);
+
+	input {
+		flex: 1;
+		min-width: 0;
+		height: 42px;
+		border: 0;
+		outline: 0;
+		background: transparent;
+		color: var(--text);
+	}
+}
+
+.posts-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+	gap: 16px;
+}
+
+.post-card {
+	position: relative;
+	display: grid;
+	gap: 12px;
+	padding: 20px;
+	overflow: hidden;
+	cursor: pointer;
+
+	&::before {
+		position: absolute;
+		top: 0;
+		left: 0;
+		width: 4px;
+		height: 100%;
+		background: var(--accent);
+		content: "";
+		opacity: 0;
+		transition: opacity var(--transition);
+	}
+
+	&:hover {
+		border-color: var(--accent);
+		box-shadow: var(--shadow-lg);
+		transform: translateY(-2px);
+
+		&::before {
+			opacity: 1;
+		}
+
+		.post-card-actions {
+			opacity: 1;
+		}
 	}
 
 	p {
-		margin-top: 0.25rem;
-		color: #8a8177;
-	}
-
-	button {
-		border-radius: 999px;
-		padding: 0.55rem 0.9rem;
-		background: #fff7ed;
-		color: #dd7c45;
+		display: -webkit-box;
+		margin: 0;
+		overflow: hidden;
+		color: var(--text2);
+		font-size: 13px;
+		line-height: 1.6;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 3;
 	}
 }
 
-.post-list-view {
-	display: grid;
-	gap: 0.9rem;
-}
-
-.article-card {
-	display: grid;
-	grid-template-columns: 1.4rem minmax(0, 1fr);
-	gap: 1.1rem;
-	width: 100%;
-	padding: 1.25rem 1.35rem;
-	border: 1px solid #ead8c6;
-	border-radius: 8px;
-	background: #fff9ef;
-	text-align: left;
-
-	&:hover {
-		border-color: #e5ad86;
-		background: #fff6ea;
-	}
+.post-card-header {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: 10px;
 
 	h2 {
-		margin-bottom: 0.65rem;
-		font-size: 1.05rem;
-		color: #3e3934;
+		display: -webkit-box;
+		margin: 0;
+		overflow: hidden;
+		font-size: 16px;
+		line-height: 1.4;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
 	}
 }
 
-.select-box {
-	width: 1.1rem;
-	height: 1.1rem;
-	margin-top: 0.15rem;
-	border: 1px solid #eb8a52;
-	border-radius: 5px;
+.badge {
+	flex: 0 0 auto;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 12px;
+	font-weight: 600;
 }
 
-.meta-row {
+.badge-published {
+	background: #e8f5e9;
+	color: var(--success);
+}
+
+.badge-draft {
+	background: #fff3e0;
+	color: var(--warning);
+}
+
+.post-card-meta,
+.post-tags {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
-	gap: 0.45rem;
-	color: #7d746b;
-
-	i {
-		width: 1px;
-		height: 0.9rem;
-		background: #e7c7ad;
-	}
-}
-
-.published-dot,
-.draft-dot {
-	width: 0.45rem;
-	height: 0.45rem;
-	border-radius: 50%;
-	background: #18bf5b;
-}
-
-.draft-dot {
-	background: #f0a33a;
-}
-
-.tag-row {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 0.45rem;
-	margin-top: 0.65rem;
+	gap: 10px;
+	color: var(--text3);
+	font-size: 12px;
 
 	span {
-		padding: 0.18rem 0.65rem;
-		border: 1px solid #f0c5a6;
-		border-radius: 999px;
-		background: #fff1e5;
-		color: #dd7c45;
+		display: inline-flex;
+		align-items: center;
+		gap: 4px;
 	}
 }
 
-.taxonomy-view {
+.post-tags span {
+	padding: 3px 8px;
+	border-radius: 5px;
+	background: var(--surface2);
+}
+
+.post-card-actions {
+	display: flex;
+	gap: 6px;
+	opacity: 0;
+	transition: opacity var(--transition);
+}
+
+.empty-state {
 	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
-	gap: 0.9rem;
-	align-content: start;
+	place-items: center;
+	gap: 10px;
+	padding: 60px 20px;
+	color: var(--text3);
+	text-align: center;
+
+	h2 {
+		margin: 0;
+		color: var(--text2);
+		font-size: 18px;
+	}
+
+	p {
+		margin: 0 0 10px;
+	}
+}
+
+.taxonomy-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+	gap: 16px;
 }
 
 .taxonomy-card {
 	display: grid;
-	grid-template-columns: 1.4rem 1fr auto;
+	grid-template-columns: 22px 1fr auto;
 	align-items: center;
-	gap: 0.75rem;
-	padding: 1rem;
-	border: 1px solid #ead8c6;
-	border-radius: 8px;
-	background: #fff9ef;
+	gap: 10px;
+	padding: 18px;
+	color: var(--text);
 	text-align: left;
 
+	&:hover {
+		border-color: var(--accent);
+		box-shadow: var(--shadow-lg);
+		transform: translateY(-2px);
+	}
+
 	span {
-		color: #9b9288;
+		color: var(--text3);
 	}
 }
 
-.empty {
-	color: #8a8177;
+.deploy-panel {
+	display: grid;
+	gap: 16px;
+	max-width: 680px;
 }
 
-.editor-shell {
+.deploy-card {
+	display: grid;
+	gap: 12px;
+	padding: 24px;
+
+	h2 {
+		margin: 0;
+		font-size: 18px;
+	}
+
+	p {
+		margin: 0;
+		color: var(--text2);
+		line-height: 1.7;
+	}
+}
+
+.running-hint {
+	margin: 0;
+	padding: 10px 12px;
+	border-radius: var(--radius-sm);
+	background: var(--surface2);
+	color: var(--text2);
+	font-size: 13px;
+}
+
+.log-panel {
+	max-height: 340px;
+	padding: 16px;
+	overflow: auto;
+	border-radius: var(--radius-sm);
+	background: #1a1a2e;
+	color: #a0ffa0;
+	font-family: "SF Mono", Consolas, monospace;
+	font-size: 12px;
+	line-height: 1.6;
+	white-space: pre-wrap;
+	word-break: break-word;
+}
+
+.editor-page {
+	flex: 1;
+	min-height: 100vh;
+	background: var(--bg);
+}
+
+.page-header {
+	position: sticky;
+	top: 0;
+	z-index: 10;
+	height: 56px;
+	padding: 0 28px;
+	border-bottom: 1px solid var(--border);
+	background: var(--surface);
+}
+
+.page-header-left {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+
+	h1 {
+		margin: 0;
+		font-size: 16px;
+		font-weight: 600;
+	}
+}
+
+.page-body {
+	max-width: 860px;
+	margin: 0 auto;
+	padding: 28px 24px;
+}
+
+.form-group {
 	display: flex;
 	flex-direction: column;
-	gap: 0.85rem;
-}
+	gap: 6px;
+	margin-bottom: 16px;
+	color: var(--text2);
+	font-size: 13px;
+	font-weight: 500;
 
-.editor-head {
-	display: grid;
-	grid-template-columns: auto minmax(0, 1fr) auto;
-	align-items: center;
-	gap: 0.85rem;
-}
+	input,
+	textarea,
+	select {
+		width: 100%;
+		padding: 10px 14px;
+		border: 1px solid var(--border);
+		border-radius: var(--radius-sm);
+		outline: none;
+		background: var(--surface2);
+		color: var(--text);
+		font-size: 14px;
+		transition: border-color var(--transition);
 
-.back-button,
-.markdown-toolbar button {
-	display: grid;
-	place-items: center;
-	width: 2.45rem;
-	height: 2.45rem;
-	border-radius: 8px;
-	background: #eee3d3;
-	color: #5d554c;
-}
-
-.title-input {
-	height: 3.1rem;
-	padding: 0 1rem;
-	border-radius: 8px;
-	background: #fffaf2;
-	font-size: 1.4rem;
-	font-weight: 800;
-	color: #332f2a;
-}
-
-.mode-tabs {
-	display: flex;
-	padding: 0.2rem;
-	border-radius: 999px;
-	background: #eee3d3;
-
-	button {
-		height: 2.1rem;
-		padding: 0 0.85rem;
-		border-radius: 999px;
-		color: #7d746b;
-
-		&.active {
-			background: #fffaf2;
-			color: #dd7c45;
+		&:focus {
+			border-color: var(--accent);
 		}
 	}
 }
 
-.meta-panel {
+.form-row {
 	display: grid;
-	grid-template-columns: 1.4fr 0.8fr 0.8fr 1fr 1fr auto;
-	gap: 0.7rem;
-	padding: 0.8rem;
-	border: 1px solid #ead8c6;
-	border-radius: 8px;
-	background: #fff9ef;
+	grid-template-columns: 1fr 1fr;
+	gap: 16px;
 }
 
-label {
-	display: grid;
-	gap: 0.3rem;
-	min-width: 0;
-	color: #80776e;
+.edit-title {
+	border: 0 !important;
+	border-bottom: 2px solid var(--border) !important;
+	border-radius: 0 !important;
+	background: transparent !important;
+	font-size: 22px !important;
+	font-weight: 700;
 
-	span {
-		font-size: 0.8rem;
-	}
-
-	input {
-		height: 2.35rem;
-		padding: 0 0.65rem;
-		border: 1px solid #e5d3bf;
-		border-radius: 8px;
-		background: #fffdf8;
-		color: #332f2a;
+	&:focus {
+		border-bottom-color: var(--accent) !important;
 	}
 }
 
-.draft-toggle {
-	align-content: end;
-	grid-template-columns: auto 1fr;
-	align-items: center;
-	gap: 0.45rem;
-
-	input {
-		width: 1rem;
-		height: 1rem;
-	}
+.label-text {
+	color: var(--text2);
 }
 
-.markdown-toolbar {
+.md-toolbar {
 	display: flex;
-	gap: 0.35rem;
-	padding: 0.35rem;
-	border: 1px solid #ead8c6;
-	border-radius: 8px;
-	background: #fff9ef;
+	flex-wrap: wrap;
+	gap: 2px;
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-bottom: 0;
+	border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+	background: var(--surface2);
+
+	button {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 32px;
+		height: 32px;
+		padding: 0;
+		border: 1px solid transparent;
+		border-radius: 6px;
+		background: transparent;
+		color: var(--text2);
+		font-family: monospace;
+		font-size: 14px;
+		transition: all 0.15s;
+
+		&:hover {
+			border-color: var(--border);
+			background: var(--surface);
+			color: var(--text);
+		}
+
+		&:active {
+			border-color: var(--accent);
+			background: var(--accent);
+			color: #fff;
+		}
+	}
+
+	.btn-heading {
+		font-family: inherit;
+		font-size: 13px;
+		font-weight: 700;
+	}
 }
 
-.writer-grid {
+.md-sep {
+	align-self: stretch;
+	width: 1px;
+	margin: 4px 6px;
+	background: var(--border);
+}
+
+.edit-content {
+	min-height: 460px;
+	border-top: 0 !important;
+	border-radius: 0 0 var(--radius-sm) var(--radius-sm) !important;
+	font-family: "SF Mono", "Fira Code", Consolas, monospace;
+	line-height: 1.8;
+	resize: vertical;
+}
+
+.btn-theme {
+	position: fixed;
+	right: 24px;
+	bottom: 24px;
+	z-index: 100;
 	display: grid;
-	flex: 1;
-	min-height: 28rem;
-	border: 1px solid #ead8c6;
-	border-radius: 8px;
-	background: #fffaf2;
-	overflow: hidden;
+	place-items: center;
+	width: 44px;
+	height: 44px;
+	border: 1px solid var(--border);
+	border-radius: 50%;
+	background: var(--surface);
+	color: var(--text);
+	box-shadow: var(--shadow-lg);
+	transition: all var(--transition);
 
-	&.mode-split {
-		grid-template-columns: 1fr 1fr;
-	}
-
-	&.mode-write,
-	&.mode-preview {
-		grid-template-columns: 1fr;
-	}
-
-	textarea,
-	.markdown-preview {
-		width: 100%;
-		min-height: 100%;
-		padding: 1.2rem;
-		background: #fffaf2;
-		color: #312d29;
-		line-height: 1.75;
-	}
-
-	textarea {
-		resize: none;
-		outline: none;
-		font-family: var(--font-basic), sans-serif;
+	&:hover {
+		transform: scale(1.08);
 	}
 }
 
-.markdown-preview {
-	overflow: auto;
-	border-left: 1px solid #ead8c6;
-
-	:deep(h1),
-	:deep(h2),
-	:deep(h3) {
-		margin: 1em 0 0.45em;
-		color: #28231f;
-	}
-
-	:deep(p),
-	:deep(li) {
-		margin: 0.5em 0;
-	}
-
-	:deep(code) {
-		padding: 0.1em 0.35em;
-		border-radius: 5px;
-		background: #efe1cf;
-	}
-
-	:deep(a) {
-		color: #d06f3b;
-	}
+.toast {
+	position: fixed;
+	top: 20px;
+	right: 20px;
+	z-index: 200;
+	max-width: 400px;
+	padding: 14px 20px;
+	border: 1px solid var(--border);
+	border-radius: var(--radius-sm);
+	background: var(--surface);
+	box-shadow: var(--shadow-lg);
+	color: var(--text);
+	font-size: 14px;
+	animation: slide-in 0.3s;
 }
 
-.editor-actions {
+.toast-success {
+	border-left: 4px solid var(--success);
+}
+
+.toast-error {
+	border-left: 4px solid var(--danger);
+}
+
+.confirm-overlay {
+	position: fixed;
+	inset: 0;
+	z-index: 150;
 	display: flex;
 	align-items: center;
-	justify-content: space-between;
-	gap: 1rem;
+	justify-content: center;
+	background: rgba(0, 0, 0, 0.45);
 }
 
-.status-stack {
+.confirm-box {
 	display: grid;
-	gap: 0.35rem;
-	min-width: 0;
-	color: #7d746b;
+	gap: 14px;
+	width: min(400px, calc(100vw - 32px));
+	padding: 28px;
+	border-radius: var(--radius);
+	background: var(--surface);
+	box-shadow: var(--shadow-lg);
+	text-align: center;
 
-	pre {
-		overflow: auto;
-		max-height: 6rem;
-		padding: 0.55rem;
-		border: 1px solid #ead8c6;
-		border-radius: 8px;
-		background: #fff9ef;
-		font-size: 0.78rem;
-		white-space: pre-wrap;
+	h2 {
+		margin: 0;
+		font-size: 18px;
+	}
+
+	p {
+		margin: 0;
+		color: var(--text2);
+		font-size: 14px;
+		line-height: 1.6;
+	}
+}
+
+.confirm-actions {
+	display: flex;
+	justify-content: center;
+	gap: 10px;
+}
+
+@keyframes slide-in {
+	from {
+		opacity: 0;
+		transform: translateX(40px);
+	}
+
+	to {
+		opacity: 1;
+		transform: translateX(0);
 	}
 }
 
 @media (max-width: 900px) {
-	.desk {
-		grid-template-columns: 1fr;
+	.admin {
+		display: block;
 	}
 
 	.sidebar {
-		min-height: auto;
+		position: static;
+		width: 100%;
+		height: auto;
 	}
 
-	.meta-panel,
-	.editor-head,
-	.writer-grid.mode-split {
+	.main {
+		max-height: none;
+		padding: 20px;
+	}
+
+	.stats-row,
+	.form-row {
 		grid-template-columns: 1fr;
 	}
 
-	.markdown-preview {
-		border-left: 0;
-		border-top: 1px solid #ead8c6;
+	.posts-grid,
+	.taxonomy-grid {
+		grid-template-columns: 1fr;
+	}
+
+	.page-header {
+		height: auto;
+		align-items: flex-start;
+		gap: 12px;
+		padding: 12px 16px;
+	}
+
+	.page-body {
+		padding: 18px 16px;
 	}
 }
 </style>
