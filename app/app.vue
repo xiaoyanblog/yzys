@@ -1,6 +1,6 @@
 <script setup lang="ts">
 const route = useRoute()
-const isManager = computed(() => route.path === '/manage')
+const isManager = computed(() => route.path === '/manage' || route.path === '/login')
 </script>
 
 <template>

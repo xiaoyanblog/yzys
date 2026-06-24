@@ -1,30 +1,13 @@
-import type { H3Event } from 'h3'
 import { unlink } from 'node:fs/promises'
 import { join, normalize, sep } from 'node:path'
-import { cwd, env } from 'node:process'
+import { cwd } from 'node:process'
+import { assertAdminEditor } from '../utils/admin-auth'
 
 interface DeletePostBody {
 	file?: string
 }
 
 const postsRoot = join(cwd(), 'content', 'posts')
-
-function assertLocalEditor(event: H3Event) {
-	if (env.NODE_ENV === 'production') {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local article manager is disabled in production.',
-		})
-	}
-
-	const host = getRequestHost(event).split(':')[0]
-	if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local article manager only accepts localhost requests.',
-		})
-	}
-}
 
 function normalizeRelativeFile(file: string) {
 	const normalized = normalize(file).replaceAll('\\', '/')
@@ -39,7 +22,7 @@ function normalizeRelativeFile(file: string) {
 }
 
 export default defineEventHandler(async (event) => {
-	assertLocalEditor(event)
+	assertAdminEditor(event)
 
 	const body = await readBody<DeletePostBody>(event)
 	if (!body.file) {

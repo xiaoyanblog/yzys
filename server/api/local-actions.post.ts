@@ -1,18 +1,20 @@
-import type { H3Event } from 'h3'
 import type { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { access } from 'node:fs/promises'
 import { join } from 'node:path'
 import { cwd, env, execPath } from 'node:process'
+import { assertAdminEditor } from '../utils/admin-auth'
 
 interface LocalActionBody {
-	action?: 'build' | 'publish'
+	action?: LocalActionKind
 	message?: string
 }
 
+type LocalActionKind = 'build' | 'publish' | 'sync'
+
 interface LocalTask {
 	id: string
-	action: 'build' | 'publish'
+	action: LocalActionKind
 	status: 'running' | 'success' | 'error'
 	stage: string
 	log: string
@@ -31,23 +33,6 @@ const buildTimeoutMs = 1000 * 60 * 5
 const gitTimeoutMs = 1000 * 60 * 2
 const taskKey = '__gss_local_action_task__'
 const globalState = globalThis as typeof globalThis & Record<string, LocalTask | undefined>
-
-function assertLocalEditor(event: H3Event) {
-	if (env.NODE_ENV === 'production') {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local actions are disabled in production.',
-		})
-	}
-
-	const host = getRequestHost(event).split(':')[0]
-	if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local actions only accept localhost requests.',
-		})
-	}
-}
 
 function appendLog(task: LocalTask, text: string) {
 	if (!text)
@@ -150,7 +135,13 @@ async function pushSite(task: LocalTask, message?: string) {
 	appendLog(task, '\n推送完成。')
 }
 
-function startTask(action: 'build' | 'publish', message?: string) {
+async function syncArticles(task: LocalTask) {
+	setStage(task, '正在从远程仓库同步文章...')
+	await run('git', ['pull', '--ff-only'], task, gitTimeoutMs)
+	appendLog(task, '\n同步完成。')
+}
+
+function startTask(action: LocalActionKind, message?: string) {
 	const running = globalState[taskKey]
 	if (running?.status === 'running')
 		return running
@@ -168,12 +159,20 @@ function startTask(action: 'build' | 'publish', message?: string) {
 
 	void (async () => {
 		try {
-			await buildSite(task)
+			if (action === 'sync') {
+				await syncArticles(task)
+			}
+			else {
+				await buildSite(task)
+			}
+
 			if (action === 'publish')
 				await pushSite(task, message)
 
 			task.status = 'success'
-			task.stage = action === 'publish' ? '发布完成' : '构建完成'
+			task.stage = action === 'publish'
+				? '发布完成'
+				: action === 'sync' ? '同步完成' : '构建完成'
 			task.endedAt = Date.now()
 		}
 		catch (error) {
@@ -190,10 +189,10 @@ function startTask(action: 'build' | 'publish', message?: string) {
 }
 
 export default defineEventHandler(async (event) => {
-	assertLocalEditor(event)
+	assertAdminEditor(event)
 
 	const body = await readBody<LocalActionBody>(event)
-	if (body.action === 'build' || body.action === 'publish') {
+	if (body.action === 'build' || body.action === 'publish' || body.action === 'sync') {
 		return {
 			ok: true,
 			task: startTask(body.action, body.message),

@@ -1,7 +1,7 @@
-import type { H3Event } from 'h3'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join, normalize, sep } from 'node:path'
-import { cwd, env } from 'node:process'
+import { cwd } from 'node:process'
+import { assertAdminEditor } from '../utils/admin-auth'
 
 interface SavePostBody {
 	file?: string
@@ -16,23 +16,6 @@ interface SavePostBody {
 }
 
 const postsRoot = join(cwd(), 'content', 'posts')
-
-function assertLocalEditor(event: H3Event) {
-	if (env.NODE_ENV === 'production') {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local article manager is disabled in production.',
-		})
-	}
-
-	const host = getRequestHost(event).split(':')[0]
-	if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local article manager only accepts localhost requests.',
-		})
-	}
-}
 
 function pad(value: number) {
 	return value.toString().padStart(2, '0')
@@ -84,7 +67,7 @@ function createFilePath(dateText: string, title: string, slug?: string) {
 }
 
 export default defineEventHandler(async (event) => {
-	assertLocalEditor(event)
+	assertAdminEditor(event)
 
 	const body = await readBody<SavePostBody>(event)
 	const title = body.title?.trim()

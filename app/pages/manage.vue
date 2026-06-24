@@ -28,7 +28,7 @@ interface EditorState {
 
 interface LocalActionTask {
 	id: string
-	action: 'build' | 'publish'
+	action: 'build' | 'publish' | 'sync'
 	status: 'running' | 'success' | 'error'
 	stage: string
 	log: string
@@ -63,10 +63,12 @@ const section = ref<SectionKey>('posts')
 const search = ref('')
 const editorOpen = ref(false)
 const saving = ref(false)
-const actionBusy = ref<'build' | 'publish' | ''>('')
+const refreshing = ref(false)
+const actionBusy = ref<'build' | 'publish' | 'sync' | ''>('')
 const actionStep = ref('')
 const actionElapsed = ref(0)
 const actionLog = ref('')
+const activeTaskId = ref('')
 const toastMessage = ref('')
 const toastType = ref<ToastType>('success')
 const theme = ref<'light' | 'dark'>('light')
@@ -165,6 +167,20 @@ function showToast(message: string, type: ToastType = 'success') {
 		if (toastMessage.value === message)
 			toastMessage.value = ''
 	}, 3000)
+}
+
+async function refreshPosts() {
+	refreshing.value = true
+	try {
+		await refresh()
+		showToast('文章列表已刷新')
+	}
+	catch (error) {
+		showToast(error instanceof Error ? error.message : '刷新失败', 'error')
+	}
+	finally {
+		refreshing.value = false
+	}
 }
 
 function splitText(value: string) {
@@ -354,8 +370,35 @@ function stopActionPolling() {
 	actionTimer = undefined
 }
 
+function startStartupTimer() {
+	stopActionPolling()
+	actionTimer = window.setInterval(() => {
+		actionElapsed.value += 1
+	}, 1000)
+}
+
+function startTaskPolling() {
+	stopActionPolling()
+	actionTimer = window.setInterval(() => {
+		actionElapsed.value += 1
+		void pollActionTask()
+	}, 1000)
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number) {
+	return Promise.race([
+		promise,
+		new Promise<T>((_, reject) => {
+			window.setTimeout(() => reject(new Error(`启动请求超过 ${Math.round(timeoutMs / 1000)} 秒没有响应。`)), timeoutMs)
+		}),
+	])
+}
+
 function applyActionTask(task: LocalActionTask | null) {
 	if (!task)
+		return
+
+	if (activeTaskId.value && task.id !== activeTaskId.value)
 		return
 
 	actionLog.value = task.log
@@ -365,11 +408,15 @@ function applyActionTask(task: LocalActionTask | null) {
 
 	if (task.status === 'success') {
 		stopActionPolling()
-		showToast(task.action === 'publish' ? '构建和推送完成' : '构建完成')
+		activeTaskId.value = ''
+		if (task.action === 'sync')
+			void refresh()
+		showToast(task.action === 'publish' ? '构建和推送完成' : task.action === 'sync' ? '文章同步完成' : '构建完成')
 	}
 
 	if (task.status === 'error') {
 		stopActionPolling()
+		activeTaskId.value = ''
 		showToast(task.error || '操作失败，请查看日志', 'error')
 	}
 }
@@ -387,26 +434,33 @@ async function pollActionTask() {
 	}
 }
 
-async function runAction(action: 'build' | 'publish') {
+async function runAction(action: 'build' | 'publish' | 'sync') {
 	stopActionPolling()
+	activeTaskId.value = ''
 	actionBusy.value = action
-	actionStep.value = '正在启动任务'
+	actionStep.value = '正在发送启动请求'
 	actionElapsed.value = 0
-	actionLog.value = '正在启动后台任务...\n'
+	actionLog.value = '正在发送启动请求...\n'
+	startStartupTimer()
 
 	try {
-		const result = await $fetch<{ task: LocalActionTask }>('/api/local-actions', {
-			method: 'POST',
-			body: {
-				action,
-				message: `update posts ${new Date().toISOString().slice(0, 10)}`,
-			},
-		})
+		const result = await withTimeout(
+			$fetch<{ task: LocalActionTask }>('/api/local-actions', {
+				method: 'POST',
+				body: {
+					action,
+					message: `update posts ${new Date().toISOString().slice(0, 10)}`,
+				},
+			}),
+			15000,
+		)
+		activeTaskId.value = result.task.id
 		applyActionTask(result.task)
 		if (result.task.status === 'running')
-			actionTimer = window.setInterval(pollActionTask, 1000)
+			startTaskPolling()
 	}
 	catch (error) {
+		stopActionPolling()
 		actionBusy.value = ''
 		actionLog.value += `\n${error instanceof Error ? error.message : '启动任务失败'}`
 		showToast('启动任务失败，请查看日志', 'error')
@@ -469,9 +523,9 @@ function toggleTheme() {
 		<header class="topbar">
 			<h1>{{ pageTitle }}</h1>
 			<div class="topbar-actions">
-				<button class="btn btn-outline btn-sm" type="button" @click="refresh()">
-					<Icon name="tabler:refresh" />
-					刷新
+				<button class="btn btn-outline btn-sm" type="button" :disabled="refreshing" @click="refreshPosts">
+					<Icon :name="refreshing ? 'tabler:loader-2' : 'tabler:refresh'" />
+					{{ refreshing ? '刷新中' : '刷新' }}
 				</button>
 				<button class="btn btn-primary" type="button" @click="openNewPost">
 					<Icon name="tabler:plus" />
@@ -479,6 +533,12 @@ function toggleTheme() {
 				</button>
 			</div>
 		</header>
+		<div v-if="actionLog && section !== 'deploy'" class="inline-action-log">
+			<p v-if="actionBusy" class="running-hint">
+				{{ actionStep }}，已等待 {{ actionElapsed }} 秒。
+			</p>
+			<pre class="log-panel compact-log">{{ actionLog }}</pre>
+		</div>
 
 		<section v-if="section === 'posts' || section === 'drafts'" class="dashboard">
 			<div class="stats-row">
@@ -565,6 +625,18 @@ function toggleTheme() {
 		</section>
 
 		<section v-else class="deploy-panel">
+			<div class="deploy-card">
+				<h2>同步文章</h2>
+				<p>一般情况下不需要使用。只有当你在另一台电脑、线上仓库或其他编辑环境中发布/修改过文章，想把远程仓库里的最新内容拉回当前本地面板时，再点击同步。</p>
+				<p>同步会执行安全的快进拉取：如果本地也有未提交改动或可能产生冲突，它会停止并在日志里提示，不会自动覆盖你的文章。</p>
+				<div class="deploy-actions">
+					<button class="btn btn-outline" type="button" :disabled="Boolean(actionBusy)" @click="runAction('sync')">
+						<Icon :name="actionBusy === 'sync' ? 'tabler:loader-2' : 'tabler:cloud-download'" />
+						{{ actionBusy === 'sync' ? '同步中' : '同步文章' }}
+					</button>
+				</div>
+			</div>
+
 			<div class="deploy-card">
 				<h2>发布到仓库</h2>
 				<p>“仅构建”会生成静态站点；“一键发布”会先构建，再提交并推送到当前 Git 远程仓库。</p>
@@ -1193,6 +1265,12 @@ button {
 	max-width: 680px;
 }
 
+.inline-action-log {
+	display: grid;
+	gap: 10px;
+	margin-bottom: 20px;
+}
+
 .deploy-card {
 	display: grid;
 	gap: 12px;
@@ -1231,6 +1309,10 @@ button {
 	line-height: 1.6;
 	white-space: pre-wrap;
 	word-break: break-word;
+}
+
+.compact-log {
+	max-height: 180px;
 }
 
 .editor-page {

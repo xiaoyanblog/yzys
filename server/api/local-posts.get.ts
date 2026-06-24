@@ -1,7 +1,7 @@
-import type { H3Event } from 'h3'
 import { readdir, readFile } from 'node:fs/promises'
 import { join, relative, sep } from 'node:path'
-import { cwd, env } from 'node:process'
+import { cwd } from 'node:process'
+import { assertAdminEditor } from '../utils/admin-auth'
 
 interface LocalPost {
 	file: string
@@ -16,23 +16,6 @@ interface LocalPost {
 }
 
 const postsRoot = join(cwd(), 'content', 'posts')
-
-function assertLocalEditor(event: H3Event) {
-	if (env.NODE_ENV === 'production') {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local article manager is disabled in production.',
-		})
-	}
-
-	const host = getRequestHost(event).split(':')[0]
-	if (!['localhost', '127.0.0.1', '[::1]', '::1'].includes(host)) {
-		throw createError({
-			statusCode: 403,
-			statusMessage: 'Local article manager only accepts localhost requests.',
-		})
-	}
-}
 
 async function listMarkdownFiles(dir: string): Promise<string[]> {
 	const entries = await readdir(dir, { withFileTypes: true })
@@ -97,7 +80,7 @@ function parseFrontmatter(source: string) {
 }
 
 export default defineEventHandler(async (event) => {
-	assertLocalEditor(event)
+	assertAdminEditor(event)
 
 	const files = await listMarkdownFiles(postsRoot)
 	const posts = await Promise.all(files.map(async (absolute): Promise<LocalPost> => {
