@@ -17,7 +17,7 @@ const basicConfig = {
 	},
 	favicon: '/yizhe-yuesheng.jpg',
 	language: 'zh-CN',
-	timeEstablished: '2026-06-23',
+	timeEstablished: '2026-12-27',
 	timeZone: 'Asia/Shanghai',
 	url: 'https://example.com/',
 	defaultCategory: '未分类',
