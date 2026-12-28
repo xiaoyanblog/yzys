@@ -7,7 +7,7 @@ const basicConfig = {
 	author: {
 		name: '奕者月生',
 		avatar: '/yizhe-yuesheng.jpg',
-		email: 'me@example.com',
+		email: '2981779683@qq.com',
 		homepage: '/',
 	},
 	copyright: {
@@ -19,7 +19,7 @@ const basicConfig = {
 	language: 'zh-CN',
 	timeEstablished: '2026-12-27',
 	timeZone: 'Asia/Shanghai',
-	url: 'https://example.com/',
+	url: 'https://blog.yangss3.cv/',
 	defaultCategory: '未分类',
 }
 
