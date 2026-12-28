@@ -10,6 +10,16 @@ useSeoMeta({
 	description: `${appConfig.title}的所有文章归档。`,
 })
 const birthYear = computed(() => appConfig.component.stats.birthYear)
+const birthMonth = computed(() => appConfig.component.stats.birthMonth)
+
+function getAge(year: string) {
+	const now = new Date()
+	const age = Number(year) - birthYear.value
+	// 当年还没到生日月份时，年龄少一岁
+	return Number(year) === now.getFullYear() && now.getMonth() + 1 < birthMonth.value
+		? age - 1
+		: age
+}
 const showTuning = ref(false)
 const spacing = ref(0)
 const column = ref(1)
@@ -79,7 +89,7 @@ function getArticleYear(article: ArticleProps) {
 			</h2>
 
 			<div class="archive-age">
-				<span>{{ Number(year) - birthYear }}</span>
+				<span>{{ getAge(year) }}</span>
 				<span class="age-label">岁</span>
 			</div>
 

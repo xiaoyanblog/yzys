@@ -45,7 +45,8 @@ export default defineAppConfig({
 
 		stats: {
 			/** 归档页面每年标题对应的年龄 */
-			birthYear: 2000,
+			birthYear: 2002,
+			birthMonth: 8,
 			/** blog-stats widget 的预置文本 */
 			wordCount: '从第一篇开始',
 		},
