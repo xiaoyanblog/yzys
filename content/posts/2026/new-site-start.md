@@ -3,6 +3,7 @@ title: 新网站成立了
 date: 2026-12-27 09:00:00
 category: 随笔
 description: 一个新的个人网站正式开始运行，用来记录文字、生活和成长。
+image: /new-site-start.jpg
 ---
 
 ## 一个新的开始
