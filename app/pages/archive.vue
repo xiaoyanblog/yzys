@@ -11,12 +11,15 @@ useSeoMeta({
 })
 const birthYear = computed(() => appConfig.component.stats.birthYear)
 const birthMonth = computed(() => appConfig.component.stats.birthMonth)
+const birthDay = computed(() => appConfig.component.stats.birthDay)
 
 function getAge(year: string) {
 	const now = new Date()
 	const age = Number(year) - birthYear.value
-	// 当年还没到生日月份时，年龄少一岁
-	return Number(year) === now.getFullYear() && now.getMonth() + 1 < birthMonth.value
+	// 当年还没到生日时，年龄少一岁
+	const beforeBirthday = now.getMonth() + 1 < birthMonth.value
+		|| (now.getMonth() + 1 === birthMonth.value && now.getDate() < birthDay.value)
+	return Number(year) === now.getFullYear() && beforeBirthday
 		? age - 1
 		: age
 }
